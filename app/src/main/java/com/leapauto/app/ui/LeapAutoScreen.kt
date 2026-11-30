@@ -112,6 +112,7 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.rememberTooltipState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import android.graphics.Bitmap
 import com.leapauto.app.ChassisParkingPhoto
@@ -477,7 +478,7 @@ fun LeapAutoScreen(
             MainNavigationTabs.ACCOUNT -> "设置"
             else -> "爱车"
         }
-        else -> "零跑智控"
+        else -> "离谱汽车"
     }
     val appBarSubtitle: String? = if (loggedIn) {
         null
@@ -660,7 +661,7 @@ fun LeapAutoScreen(
             tonalElevation = 0.dp,
             shape = RoundedCornerShape(24.dp),
             title = { Text("登录状态已失效") },
-            text = { Text("你的账号已在其他地方登录，请在零跑智控APP中重新登录后再使用。") },
+            text = { Text("你的账号已在其他地方登录，请在离谱汽车APP中重新登录后再使用。") },
             confirmButton = {
                 TextButton(
                     onClick = {
@@ -1078,11 +1079,19 @@ fun LeapAutoScreen(
                             )
                         }
                         ScreenDestination.SCHEDULED_AC -> {
+                            val effectiveCarType = status?.carType ?: vehicleDisplayModel.ifBlank { vehicleModel }
+                            val rearEligible = !RearSeatComfortPolicy.isModelExcludedFromRearSeats(effectiveCarType)
+                            val rearAvailabilityKnown = status != null || !rearEligible
                             ScheduledAcPageContent(
                                 initialPlan = scheduledAcPlan,
                                 onLoad = onLoadScheduledAc,
                                 temperatureRange = hvacCapability.temperatureMinC..hvacCapability.temperatureMaxC,
                                 fanRange = hvacCapability.effectiveUiFanRange(),
+                                showLeftRearHeating = rearEligible && status?.leftRearSeatHeating != null,
+                                showLeftRearVent = rearEligible && status?.leftRearSeatVentilation != null,
+                                showRightRearHeating = rearEligible && status?.rightRearSeatHeating != null,
+                                showRightRearVent = rearEligible && status?.rightRearSeatVentilation != null,
+                                rearAvailabilityKnown = rearAvailabilityKnown,
                                 onConfirm = { plan ->
                                     onApplyScheduledAc(plan)
                                 },
@@ -1231,7 +1240,7 @@ private fun LoginContent(
                         )
                         Image(
                             painter = painterResource(R.drawable.ic_launcher_foreground),
-                            contentDescription = "零跑智控",
+                            contentDescription = "离谱汽车",
                             modifier = Modifier.fillMaxSize()
                         )
                     }
@@ -1242,7 +1251,7 @@ private fun LoginContent(
 
             // 2. 标题与标语（保留5连击唤起开发者 Token 导入弹窗）
             Text(
-                text = "零跑智控",
+                text = "离谱汽车",
                 style = MaterialTheme.typography.headlineMedium,
                 fontWeight = FontWeight.Bold,
                 color = MaterialTheme.colorScheme.onSurface,
@@ -3202,6 +3211,19 @@ private fun TripLogConfigCard(
     var fuelPrice by remember {
         mutableDoubleStateOf(store.loadFuelPrice())
     }
+    // 监听充电记录/行程弹窗反向同步的家充单价或电池容量变更，确保返回设置页实时回显
+    DisposableEffect(vin, vehicleModel) {
+        val listener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+            when (key) {
+                "electricity_price" -> electricityPrice = store.loadElectricityPrice()
+                "battery_capacity_$vin" -> batteryCapacity = store.loadBatteryCapacityKwh(vin, vehicleModel)
+                "fuel_tank_capacity_$vin" -> fuelTankCapacity = store.loadFuelTankCapacityLiters(vin, vehicleModel)
+                "fuel_price" -> fuelPrice = store.loadFuelPrice()
+            }
+        }
+        store.registerListener(listener)
+        onDispose { store.unregisterListener(listener) }
+    }
     var expanded by rememberSaveable { mutableStateOf(false) }
     val arrowRotation by animateFloatAsState(
         targetValue = if (expanded) 90f else 0f,
@@ -3251,15 +3273,15 @@ private fun TripLogConfigCard(
                 Spacer(Modifier.width(12.dp))
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text(
-                        if (isReev) "油电容量与能耗单价配置" else "电池容量和电费单价配置",
+                        if (isReev) "油电容量与能耗单价配置" else "电池电费配置",
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold
                     )
                     Text(
                         if (isReev) {
-                            "电池 ${"%.1f".format(batteryCapacity)} kWh · 油箱 ${"%.0f".format(fuelTankCapacity)}L · 电价 ¥${"%.2f".format(electricityPrice)}"
+                            "电池 ${"%.1f".format(batteryCapacity)} kWh · 油箱 ${"%.0f".format(fuelTankCapacity)}L · 家充单价 ¥${"%.2f".format(electricityPrice)}"
                         } else {
-                            "电池容量 ${"%.1f".format(batteryCapacity)} kWh · 电费单价 ¥${"%.2f".format(electricityPrice)}/度"
+                            "电池容量${"%.1f".format(batteryCapacity)}kWh·家充单价¥${"%.2f".format(electricityPrice)}/度，快充单价在充电记录中单独设置"
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -3284,7 +3306,7 @@ private fun TripLogConfigCard(
                         .background(MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.2f))
                 )
 
-                // 配置项 1: 动力电池容量
+                // 配置项 1: 电池容量
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -3295,7 +3317,7 @@ private fun TripLogConfigCard(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = "动力电池容量",
+                        text = "电池容量",
                         style = MaterialTheme.typography.bodyMedium,
                         fontWeight = FontWeight.Medium
                     )
@@ -3325,7 +3347,7 @@ private fun TripLogConfigCard(
                     }
                 }
 
-                // 配置项 2: 充电电费单价
+                // 配置项 2: 家充单价
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -3336,7 +3358,7 @@ private fun TripLogConfigCard(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = "充电电费单价",
+                        text = "家充单价",
                         style = MaterialTheme.typography.bodyMedium,
                         fontWeight = FontWeight.Medium
                     )
@@ -3459,7 +3481,7 @@ private fun TripLogConfigCard(
         var tempCapacityStr by remember { mutableStateOf(String.format(java.util.Locale.US, "%.1f", batteryCapacity)) }
         AlertDialog(
             onDismissRequest = { showBatteryDialog = false },
-            title = { Text("设置动力电池总容量", fontWeight = FontWeight.Bold) },
+            title = { Text("设置电池容量", fontWeight = FontWeight.Bold) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("请输入车辆动力电池的标称/额定容量（kWh），用于根据电量百分比计算消耗电量与百公里电耗：", style = MaterialTheme.typography.bodySmall)
@@ -3530,10 +3552,10 @@ private fun TripLogConfigCard(
         var tempPriceStr by remember { mutableStateOf(String.format(java.util.Locale.US, "%.2f", electricityPrice)) }
         AlertDialog(
             onDismissRequest = { showPriceDialog = false },
-            title = { Text("设置充电电费单价", fontWeight = FontWeight.Bold) },
+            title = { Text("设置家充单价", fontWeight = FontWeight.Bold) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("用于计算单次行程电费花费（支持家充谷电或公充均价）：", style = MaterialTheme.typography.bodySmall)
+                    Text("用于计算单次行程电费花费（快充单价请在充电记录中单独设置）：", style = MaterialTheme.typography.bodySmall)
                     OutlinedTextField(
                         value = tempPriceStr,
                         onValueChange = { input ->
@@ -8005,9 +8027,18 @@ private fun QuickVehicleButton(
     val haptic = LocalHapticFeedback.current
     val view = androidx.compose.ui.platform.LocalView.current
     val context = LocalContext.current
+    val latestOnClick by rememberUpdatedState(onClick)
+    val latestOnLongPressConfirm by rememberUpdatedState(onLongPressConfirm)
     val coroutineScope = rememberCoroutineScope()
     var isHolding by remember { mutableStateOf(false) }
     val holdProgress = remember { androidx.compose.animation.core.Animatable(0f) }
+
+    LaunchedEffect(isSensitive, inProgress) {
+        if (!isSensitive || inProgress) {
+            isHolding = false
+            holdProgress.snapTo(0f)
+        }
+    }
 
     val infiniteTransition = rememberInfiniteTransition(label = "inProgressPulse")
     val pulseAlpha by infiniteTransition.animateFloat(
@@ -8056,18 +8087,23 @@ private fun QuickVehicleButton(
                         )
                     )
                     completed = true
-                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                    onLongPressConfirm?.invoke()
-                }
-                val up = waitForUpOrCancellation()
-                job.cancel()
-                coroutineScope.launch {
-                    holdProgress.snapTo(0f)
                     isHolding = false
+                    holdProgress.snapTo(0f)
+                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                    latestOnLongPressConfirm?.invoke()
+                }
+                val up = try {
+                    waitForUpOrCancellation()
+                } finally {
+                    job.cancel()
+                    isHolding = false
+                    coroutineScope.launch {
+                        holdProgress.snapTo(0f)
+                    }
                 }
                 if (up != null && !completed) {
                     HapticFeedbackHelper.performMechanicalClick(view, context)
-                    onClick()
+                    latestOnClick()
                 }
             }
         }
@@ -8096,7 +8132,7 @@ private fun QuickVehicleButton(
     ) {
         Box(contentAlignment = Alignment.Center) {
             // 高敏感操作 1.2 秒长按环形外圈蓄力进度光环
-            if (isSensitive && isHolding) {
+            if (isSensitive && !inProgress && isHolding) {
                 val successColor = MaterialTheme.statusGood
                 val chargingColor = MaterialTheme.statusGood
                 Canvas(modifier = Modifier.size(54.dp)) {
@@ -12208,7 +12244,7 @@ fun SeatComfortControlCard(
     vehicleModel: String = ""
 ) {
     val effectiveModel = status?.carType ?: vehicleModel
-    val supportsRearSeats = RearSeatComfortPolicy.supportsRearSeats(effectiveModel)
+    val rearEligible = !RearSeatComfortPolicy.isModelExcludedFromRearSeats(effectiveModel)
 
     // 硬件能力检测（信号存在即具备硬件，不支持项自适应隐藏）
     val hasDriverHeating = status == null || status.driverSeatHeating != null
@@ -12217,11 +12253,11 @@ fun SeatComfortControlCard(
     val hasPassengerVent = status == null || status.passengerSeatVentilation != null
     val hasFrontRow = hasDriverHeating || hasDriverVent || hasPassengerHeating || hasPassengerVent
 
-    val hasLeftRearHeating = supportsRearSeats && status?.leftRearSeatHeating != null
-    val hasLeftRearVent = supportsRearSeats && status?.leftRearSeatVentilation != null
-    val hasRightRearHeating = supportsRearSeats && status?.rightRearSeatHeating != null
-    val hasRightRearVent = supportsRearSeats && status?.rightRearSeatVentilation != null
-    val hasRearRow = supportsRearSeats && (hasLeftRearHeating || hasLeftRearVent || hasRightRearHeating || hasRightRearVent)
+    val hasLeftRearHeating = rearEligible && status?.leftRearSeatHeating != null
+    val hasLeftRearVent = rearEligible && status?.leftRearSeatVentilation != null
+    val hasRightRearHeating = rearEligible && status?.rightRearSeatHeating != null
+    val hasRightRearVent = rearEligible && status?.rightRearSeatVentilation != null
+    val hasRearRow = hasLeftRearHeating || hasLeftRearVent || hasRightRearHeating || hasRightRearVent
 
     val hasSteerHeating = status == null || status.steeringWheelHeating != null || status.steeringWheelHeatingLevel != null
     val hasMirrorHeating = status == null || status.rearviewMirrorHeating != null

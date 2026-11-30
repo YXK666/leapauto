@@ -100,15 +100,44 @@ class ControlWidget : AppWidgetProvider() {
          * This uses a separate work name so a parked cadence request cannot
          * suppress the command's follow-up refresh.
          */
-        fun enqueueCommandSync(context: Context) {
-            val request = OneTimeWorkRequestBuilder<WidgetSyncWorker>()
+        fun enqueueCommandSync(context: Context, delaySeconds: Long = 0L) {
+            val builder = OneTimeWorkRequestBuilder<WidgetSyncWorker>()
                 .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
-                .build()
+            if (delaySeconds > 0L) {
+                builder.setInitialDelay(delaySeconds, TimeUnit.SECONDS)
+            }
             WorkManager.getInstance(context.applicationContext).enqueueUniqueWork(
                 COMMAND_SYNC_WORK_NAME,
                 ExistingWorkPolicy.REPLACE,
+                builder.build()
+            )
+        }
+
+        /** 刚停车且仍处于解锁态时的短时追刷任务，捕获下车后门把手锁车/远离自动锁车。 */
+        fun enqueuePostParkLockCheck(
+            context: Context,
+            delaySeconds: Long,
+            attempt: Int,
+            rescheduleAfterCurrentSync: Boolean = false
+        ) {
+            val request = OneTimeWorkRequestBuilder<WidgetSyncWorker>()
+                .setInitialDelay(delaySeconds.coerceAtLeast(1L), TimeUnit.SECONDS)
+                .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
+                .setInputData(workDataOf(WidgetSyncWorker.KEY_POST_PARK_LOCK_ATTEMPT to attempt))
+                .build()
+            WorkManager.getInstance(context.applicationContext).enqueueUniqueWork(
+                POST_PARK_LOCK_SYNC_WORK_NAME,
+                if (rescheduleAfterCurrentSync) {
+                    ExistingWorkPolicy.APPEND_OR_REPLACE
+                } else {
+                    ExistingWorkPolicy.REPLACE
+                },
                 request
             )
+        }
+
+        fun cancelPostParkLockCheck(context: Context) {
+            WorkManager.getInstance(context.applicationContext).cancelUniqueWork(POST_PARK_LOCK_SYNC_WORK_NAME)
         }
 
         /** Keeps a single silent refresh alive while at least one widget is installed. */
@@ -139,6 +168,7 @@ class ControlWidget : AppWidgetProvider() {
         ) {
             if (driving == true) {
                 cancelPeriodicSync(context)
+                cancelPostParkLockCheck(context)
                 val request = OneTimeWorkRequestBuilder<WidgetSyncWorker>()
                     .setInitialDelay(DRIVING_SYNC_INTERVAL_SECONDS, TimeUnit.SECONDS)
                     .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
@@ -159,6 +189,7 @@ class ControlWidget : AppWidgetProvider() {
                 schedulePeriodicSync(context)
             } else {
                 WorkManager.getInstance(context.applicationContext).cancelUniqueWork(RAPID_WORK_NAME)
+                cancelPostParkLockCheck(context)
                 cancelPeriodicSync(context)
             }
         }
@@ -262,7 +293,11 @@ class ControlWidget : AppWidgetProvider() {
                         chargeState = snapshot.chargeState,
                         chargeRemainTime = snapshot.chargeRemainTime,
                         fallbackLabel = snapshot.statusLabel,
-                        soc = snapshot.chargeSoc
+                        soc = snapshot.chargeSoc,
+                        chargingPower = snapshot.chargingPower,
+                        scheduledChargeStart = store.loadStoredScheduledChargeStartTime(
+                            session.selectedVin.ifBlank { snapshot.vin }
+                        )
                     )
                 )
                 val access = store.widgetAccess(snapshot, session)
@@ -350,7 +385,15 @@ class ControlWidget : AppWidgetProvider() {
                 )
             )
             applyPureRangeTone(themeContext, views, soc, effectivePowerType, preciseSocText)
-            setWidgetStatusText(themeContext, views, WidgetStatusMapper.presentation(displayStatus, carType))
+            setWidgetStatusText(
+                themeContext,
+                views,
+                WidgetStatusMapper.presentation(
+                    status = displayStatus,
+                    carType = carType,
+                    scheduledChargeStart = store.loadStoredScheduledChargeStartTime(session.selectedVin)
+                )
+            )
             val acEnabled = WidgetAcMapper.state(displayStatus)
             val acTone = ClimateTemperatureToneResolver.tone(
                 acEnabled = acEnabled,
@@ -363,7 +406,7 @@ class ControlWidget : AppWidgetProvider() {
                 context = themeContext,
                 views = views,
                 actions = store.loadWidget4x2Actions(),
-                locked = WidgetStatusMapper.locked(displayStatus),
+                locked = store.resolveEffectiveLock(session.selectedVin, WidgetStatusMapper.locked(displayStatus)),
                 trunkState = TrunkStateMapper.fromSignal(displayStatus.opt("bbcmBackDoorStatus")),
                 sentryEnabled = WidgetSentryMapper.state(displayStatus),
                 acEnabled = acEnabled,
@@ -433,7 +476,8 @@ class ControlWidget : AppWidgetProvider() {
                         snapshot.carType.contains("T03", ignoreCase = true) && it == "车窗未关闭"
                     },
                     soc = snapshot.chargeSoc,
-                    chargingPower = snapshot.chargingPower
+                    chargingPower = snapshot.chargingPower,
+                    scheduledChargeStart = store.loadStoredScheduledChargeStartTime(configVin)
                 )
             )
             val updatedText = formatUpdatedWithCabinTemp(snapshot.updated, snapshot.cabinTemperature)
@@ -771,6 +815,11 @@ class ControlWidget : AppWidgetProvider() {
                 if (visible && presentation?.showChargingIcon == true) View.VISIBLE else View.GONE
             )
             if (visible) {
+                views.setInt(
+                    R.id.widgetStatusContainer,
+                    "setBackgroundResource",
+                    resolveWidgetStatusPillBackground(context)
+                )
                 views.setTextViewText(R.id.txtWGeneralStatus, text)
                 val color = ContextCompat.getColor(widgetThemeContext(context), widgetStatusColorResource(text))
                 views.setTextColor(R.id.txtWGeneralStatus, color)
@@ -908,11 +957,12 @@ class ControlWidget : AppWidgetProvider() {
                     false
                 )
             )
-            val darkTheme = widgetEffectiveDarkTheme(context)
-            val unitColor = if (isTransparentMicrocrystal(context)) {
-                if (darkTheme) onSurface else ContextCompat.getColor(themeCtx, R.color.widget_on_surface_high_contrast)
-            } else onSurfaceVariant
-            // 与主界面严格对齐：公里数大字为沉稳白/炭黑，单位为次级文字灰，仅百分比显示当前状态能量色
+            val unitColor = ContextCompat.getColor(
+                themeCtx,
+                if (isTransparentMicrocrystal(context)) R.color.widget_on_surface_high_contrast
+                else R.color.widget_on_surface_variant
+            )
+            // 与主界面严格对齐：公里数大字为沉稳白/炭黑；层峦叠嶂透明微晶下单位提亮为高对比度纯白/纯黑，其余保持次级文字灰
             views.setTextColor(R.id.txtWRange, onSurface)
             views.setTextColor(R.id.txtWRangeUnit, unitColor)
             val cleanSoc = (socText?.takeIf { it.isNotBlank() } ?: if (soc != null) "$progress%" else "")
@@ -936,10 +986,76 @@ class ControlWidget : AppWidgetProvider() {
             }
         }
 
-        private fun widgetStatusColorResource(text: String?): Int = when {
+        internal fun widgetStatusPillBackgroundResource(
+            darkTheme: Boolean,
+            opacity: Int = SessionStore.WIDGET_OPACITY_OPAQUE,
+            bgStyle: Int = SessionStore.WIDGET_BG_STYLE_LANDSCAPE,
+            effectiveThemeId: String = VehicleThemePolicy.ORIGINAL_THEME_ID,
+            hasThemeBackground: Boolean = false
+        ): Int {
+            if (hasThemeBackground) {
+                return when (effectiveThemeId) {
+                    "7" -> R.drawable.widget_status_pill_snow
+                    "5" -> R.drawable.widget_status_pill_stone
+                    "8" -> R.drawable.widget_status_pill_sky
+                    else -> if (darkTheme) R.drawable.widget_status_pill_dark else R.drawable.widget_status_pill_light
+                }
+            }
+            if (bgStyle == SessionStore.WIDGET_BG_STYLE_LANDSCAPE) {
+                return if (darkTheme) R.drawable.widget_status_pill_dark else R.drawable.widget_status_pill_light
+            }
+            return when {
+                darkTheme && opacity == 25 -> R.drawable.widget_status_pill_25_dark
+                darkTheme && opacity == 50 -> R.drawable.widget_status_pill_50_dark
+                darkTheme && opacity == 75 -> R.drawable.widget_status_pill_75_dark
+                darkTheme -> R.drawable.widget_status_pill_dark
+                opacity == 25 -> R.drawable.widget_status_pill_25_light
+                opacity == 50 -> R.drawable.widget_status_pill_50_light
+                opacity == 75 -> R.drawable.widget_status_pill_75_light
+                else -> R.drawable.widget_status_pill_light
+            }
+        }
+
+        internal fun resolveWidgetStatusPillBackground(
+            context: Context,
+            darkTheme: Boolean = widgetEffectiveDarkTheme(context)
+        ): Int {
+            val store = SessionStore(context)
+            val (effectiveThemeId, hasThemeBackground) = resolveActiveThemeBackgroundState(context, store)
+            return widgetStatusPillBackgroundResource(
+                darkTheme = darkTheme,
+                opacity = store.loadWidgetOpacity(),
+                bgStyle = store.loadWidgetBackgroundStyle(),
+                effectiveThemeId = effectiveThemeId,
+                hasThemeBackground = hasThemeBackground
+            )
+        }
+
+        private fun resolveActiveThemeBackgroundState(
+            context: Context,
+            store: SessionStore = SessionStore(context)
+        ): Pair<String, Boolean> {
+            val vin = store.load().selectedVin
+            val activeThemeId = ThemeManager.getActiveThemeId(context, vin)
+            val is3dSupported = ThemeManager.isVehicle3DSupported(context, vin)
+            val effectiveThemeId = VehicleThemePolicy.activeThemeId(is3dSupported, activeThemeId)
+            val hasThemeBackground = when (VehicleThemePolicy.background(is3dSupported, activeThemeId)) {
+                VehicleThemePolicy.Background.ORIGINAL -> false
+                VehicleThemePolicy.Background.BUILT_IN_SNOW -> true
+                VehicleThemePolicy.Background.DOWNLOADED -> {
+                    val file4x2 = ThemeManager.getWidget4x2BgFile(context, effectiveThemeId)
+                    val file3d = ThemeManager.get3dBgFile(context, effectiveThemeId)
+                    (file4x2 != null && file4x2.exists() && file4x2.length() > 0L) ||
+                        (file3d != null && file3d.exists() && file3d.length() > 0L)
+                }
+            }
+            return effectiveThemeId to hasThemeBackground
+        }
+
+        internal fun widgetStatusColorResource(text: String?): Int = when {
             text?.startsWith("剩余") == true -> R.color.energy_green
             text?.startsWith("行驶中") == true -> R.color.driving_cyan
-            text == "充电中" || text == "充电完成" -> R.color.energy_green
+            text == "充电中" || text == "充电完成" || text == "预约充电等待" || text?.endsWith("开始充电") == true -> R.color.energy_green
             text == "车窗未关闭" -> R.color.alert_red
             else -> R.color.widget_on_surface_variant
         }
@@ -1176,11 +1292,32 @@ class ControlWidget : AppWidgetProvider() {
             views.setInt(R.id.widgetRoot, "setBackgroundResource", 0)
         }
 
+        internal fun isOriginalThemeTransparentMicrocrystal(
+            hasThemeBackground: Boolean,
+            bgStyle: Int,
+            opacity: Int
+        ): Boolean = !hasThemeBackground &&
+            bgStyle == SessionStore.WIDGET_BG_STYLE_MICROCRYSTAL &&
+            opacity < SessionStore.WIDGET_OPACITY_OPAQUE
+
+        internal fun secondaryTextColorResource(
+            hasThemeBackground: Boolean,
+            bgStyle: Int,
+            opacity: Int
+        ): Int = if (isOriginalThemeTransparentMicrocrystal(hasThemeBackground, bgStyle, opacity)) {
+            R.color.widget_on_surface_high_contrast
+        } else {
+            R.color.widget_on_surface_variant
+        }
+
         internal fun isTransparentMicrocrystal(context: Context): Boolean {
             val store = SessionStore(context)
-            val opacity = store.loadWidgetOpacity()
-            val bgStyle = store.loadWidgetBackgroundStyle()
-            return bgStyle == SessionStore.WIDGET_BG_STYLE_MICROCRYSTAL && opacity == 25
+            val (_, hasThemeBackground) = resolveActiveThemeBackgroundState(context, store)
+            return isOriginalThemeTransparentMicrocrystal(
+                hasThemeBackground = hasThemeBackground,
+                bgStyle = store.loadWidgetBackgroundStyle(),
+                opacity = store.loadWidgetOpacity()
+            )
         }
 
         private fun applyStaticAppearance(context: Context, views: RemoteViews) {
@@ -1188,15 +1325,22 @@ class ControlWidget : AppWidgetProvider() {
             val onSurfaceVariant = ContextCompat.getColor(context, R.color.widget_on_surface_variant)
             val actionIcon = ContextCompat.getColor(context, R.color.widget_action_icon)
             val darkTheme = widgetEffectiveDarkTheme(context)
-            val secondaryText = if (isTransparentMicrocrystal(context)) {
-                if (darkTheme) onSurface else ContextCompat.getColor(context, R.color.widget_on_surface_high_contrast)
-            } else onSurfaceVariant
+            val secondaryText = ContextCompat.getColor(
+                context,
+                if (isTransparentMicrocrystal(context)) R.color.widget_on_surface_high_contrast
+                else R.color.widget_on_surface_variant
+            )
             views.setTextColor(R.id.txtWTitle, onSurface)
             views.setTextColor(R.id.txtWUpdated, secondaryText)
             views.setTextColor(R.id.txtWRange, onSurface)
             views.setTextColor(R.id.txtWRangeUnit, secondaryText)
             views.setTextColor(R.id.txtWPureSoc, onSurface)
             views.setTextColor(R.id.txtWGeneralStatus, onSurfaceVariant)
+            views.setInt(
+                R.id.widgetStatusContainer,
+                "setBackgroundResource",
+                resolveWidgetStatusPillBackground(context, darkTheme)
+            )
             val slotIds = listOf(R.id.slotW1, R.id.slotW2, R.id.slotW3, R.id.slotW4, R.id.slotW5)
             val btnBgIds = listOf(R.id.btnBgSlot1, R.id.btnBgSlot2, R.id.btnBgSlot3, R.id.btnBgSlot4, R.id.btnBgSlot5)
             val imgIds = listOf(R.id.imgWSlot1, R.id.imgWSlot2, R.id.imgWSlot3, R.id.imgWSlot4, R.id.imgWSlot5)
@@ -1254,6 +1398,7 @@ class ControlWidget : AppWidgetProvider() {
         private const val PERIODIC_WORK_NAME = "widget_status_periodic_sync"
         private const val RAPID_WORK_NAME = "widget_status_rapid_sync"
         private const val COMMAND_SYNC_WORK_NAME = "widget_command_sync"
+        private const val POST_PARK_LOCK_SYNC_WORK_NAME = "widget_post_park_lock_sync"
         private const val DRIVING_SYNC_INTERVAL_SECONDS = 10L
     }
 
@@ -1287,8 +1432,8 @@ class ControlWidget : AppWidgetProvider() {
             }
             Intent.ACTION_MY_PACKAGE_REPLACED -> {
                 // Existing launcher instances may retain the old RemoteViews after an APK upgrade.
-                // Rebind both providers so newly added layout resources are visible immediately.
-                refreshData(context)
+                // Rebind both providers with full updateAppWidget so updated layout margins/resources apply immediately.
+                refreshAppearance(context)
                 enqueueSync(context)
                 return
             }
@@ -1299,6 +1444,7 @@ class ControlWidget : AppWidgetProvider() {
     override fun onDisabled(context: Context) {
         if (!CompactControlWidget.hasInstances(context)) {
             WorkManager.getInstance(context.applicationContext).cancelUniqueWork(RAPID_WORK_NAME)
+            cancelPostParkLockCheck(context)
             cancelPeriodicSync(context)
         }
         super.onDisabled(context)

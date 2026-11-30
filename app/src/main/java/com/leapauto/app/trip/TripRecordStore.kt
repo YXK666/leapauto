@@ -6,7 +6,8 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 class TripRecordStore(context: Context) {
-    private val prefs = context.getSharedPreferences("leapauto_trip_records", Context.MODE_PRIVATE)
+    private val appContext = context.applicationContext ?: context
+    private val prefs = appContext.getSharedPreferences("leapauto_trip_records", Context.MODE_PRIVATE)
 
     @Synchronized
     fun loadRecords(vin: String): List<TripRecord> {
@@ -53,8 +54,7 @@ class TripRecordStore(context: Context) {
         val records = loadRecords(vin).toMutableList()
         if (records.isNotEmpty()) {
             val first = records[0]
-            val isRecent = System.currentTimeMillis() - first.endTimeEpochMs < 30 * 60 * 1000L
-            if (isRecent) {
+            if (shouldBackfillEndLocation(first, cp, System.currentTimeMillis())) {
                 records[0] = first.copy(endLocation = location)
                 saveRecords(vin, records)
             }
@@ -149,13 +149,18 @@ class TripRecordStore(context: Context) {
     }
 
     fun loadElectricityPrice(): Double {
-        val f = prefs.getFloat("electricity_price", 0.58f)
-        return String.format(java.util.Locale.US, "%.2f", f).toDoubleOrNull() ?: 0.58
+        val f = prefs.getFloat("electricity_price", DEFAULT_ELECTRICITY_PRICE.toFloat())
+        return String.format(java.util.Locale.US, "%.2f", f).toDoubleOrNull() ?: DEFAULT_ELECTRICITY_PRICE
     }
 
-    fun saveElectricityPrice(price: Double) {
+    /** 保存设置中的家充单价，默认同步更新充电记录中的慢充默认单价（不影响已单独修改过的单笔充电记录）。 */
+    fun saveElectricityPrice(price: Double, syncSlowChargeDefault: Boolean = true) {
         val rounded = String.format(java.util.Locale.US, "%.2f", price.coerceIn(0.1, 5.0)).toFloat()
         prefs.edit().putFloat("electricity_price", rounded).apply()
+        if (syncSlowChargeDefault) {
+            com.leapauto.app.charge.ChargePriceStore(appContext)
+                .saveDefaultSlowPrice(rounded.toDouble(), syncHomePrice = false)
+        }
     }
 
     fun loadFuelPrice(): Double {
@@ -183,7 +188,29 @@ class TripRecordStore(context: Context) {
     }
 
     companion object {
+        const val DEFAULT_ELECTRICITY_PRICE = 0.58
         const val DEFAULT_FUEL_PRICE = 8.35 // 2026年11月全国 92号汽油最新均价 8.35 元/L
+        internal const val MISSING_END_LOCATION_BACKFILL_WINDOW_MS = 12 * 60 * 60 * 1000L
+
+        /**
+         * 判断是否应当用当前解析到的驻车地名回填最近一条行程的终点：
+         * 1. 车辆处于行驶中时禁止回填，避免污染已完成的历史行程；
+         * 2. 仅当最近一条行程终点缺失（null/空白）、停车后未再发生明显位移（< 0.2km）且在 12 小时内时补齐；
+         * 3. 若该行程已有有效终点，则保留原终点不再覆盖。
+         */
+        internal fun shouldBackfillEndLocation(
+            latestRecord: TripRecord,
+            checkpoint: TripCheckpoint?,
+            nowEpochMs: Long
+        ): Boolean {
+            if (checkpoint?.isDriving == true) return false
+            if (!latestRecord.endLocation.isNullOrBlank()) return false
+            val ageMs = nowEpochMs - latestRecord.endTimeEpochMs
+            if (ageMs < 0L || ageMs >= MISSING_END_LOCATION_BACKFILL_WINDOW_MS) return false
+            val mileageUnchanged = checkpoint == null ||
+                kotlin.math.abs(checkpoint.mileage - latestRecord.endMileage) < 0.2
+            return mileageUnchanged
+        }
 
         fun computeSummary(records: List<TripRecord>): TripSummary {
             val drivingTrips = records.filter { it.type == TripType.DRIVING }
