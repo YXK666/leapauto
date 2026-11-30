@@ -478,7 +478,7 @@ fun LeapAutoScreen(
             MainNavigationTabs.ACCOUNT -> "设置"
             else -> "爱车"
         }
-        else -> "离谱汽车"
+        else -> "零跑智控"
     }
     val appBarSubtitle: String? = if (loggedIn) {
         null
@@ -661,7 +661,7 @@ fun LeapAutoScreen(
             tonalElevation = 0.dp,
             shape = RoundedCornerShape(24.dp),
             title = { Text("登录状态已失效") },
-            text = { Text("你的账号已在其他地方登录，请在离谱汽车APP中重新登录后再使用。") },
+            text = { Text("你的账号已在其他地方登录，请在零跑智控APP中重新登录后再使用。") },
             confirmButton = {
                 TextButton(
                     onClick = {
@@ -1240,7 +1240,7 @@ private fun LoginContent(
                         )
                         Image(
                             painter = painterResource(R.drawable.ic_launcher_foreground),
-                            contentDescription = "离谱汽车",
+                            contentDescription = "零跑智控",
                             modifier = Modifier.fillMaxSize()
                         )
                     }
@@ -1251,7 +1251,7 @@ private fun LoginContent(
 
             // 2. 标题与标语（保留5连击唤起开发者 Token 导入弹窗）
             Text(
-                text = "离谱汽车",
+                text = "零跑智控",
                 style = MaterialTheme.typography.headlineMedium,
                 fontWeight = FontWeight.Bold,
                 color = MaterialTheme.colorScheme.onSurface,

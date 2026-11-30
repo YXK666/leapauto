@@ -328,6 +328,12 @@ fun TripHistoryScreen(
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             textAlign = androidx.compose.ui.text.style.TextAlign.Center
                         )
+                        Text(
+                            text = "排查提示：行驶记录依赖打开 App 期间收到的车况数据（App 关闭时行驶无法记录）。若开车后仍无记录，请到「我的 → 错误日志」查看是否缺少里程/电量遥测字段。",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f),
+                            textAlign = androidx.compose.ui.text.style.TextAlign.Center
+                        )
                     }
                 }
             } else {

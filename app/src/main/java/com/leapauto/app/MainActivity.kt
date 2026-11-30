@@ -2789,6 +2789,27 @@ class MainActivity : ComponentActivity() {
 
                     val fuelSocPercent = VehicleStatusMapper.fuelSocPercent(signalMap)?.toDouble()
 
+                    // 行驶记录采集诊断：关键字段缺失时静默跳过对账，这里记录原因供车主自查（限频 10 分钟）
+                    if (mileageKm == null || socPercent == null) {
+                        val now = System.currentTimeMillis()
+                        if (now - lastTripFieldDiagAtMs > 10 * 60 * 1000L) {
+                            lastTripFieldDiagAtMs = now
+                            val missing = buildList {
+                                if (mileageKm == null) add("里程 totalMileage(1318)")
+                                if (socPercent == null) add("电量 preciseSoc(100003)/soc(1204)")
+                            }.joinToString("、")
+                            ErrorLogs.repository.record(
+                                ErrorLogEntry(
+                                    timestampMs = now,
+                                    category = ErrorLogCategory.PARSE_FAILURE,
+                                    stage = "trip_log_field_missing",
+                                    appVersion = BuildConfig.VERSION_NAME,
+                                    message = "车况更新缺少 $missing 字段，本次无法对账生成行驶记录（不影响其他功能）"
+                                )
+                            )
+                        }
+                    }
+
                     com.leapauto.app.trip.TripReconciliationEngine.processTelemetry(
                         context = applicationContext,
                         vin = session.selectedVin,
@@ -5282,5 +5303,9 @@ class MainActivity : ComponentActivity() {
         const val BLUETOOTH_PERMISSION_REQUEST = 1202
         const val AUTO_REFRESH_INTERVAL_MS = 10_000L
         const val POST_CONTROL_STATUS_REFRESH_DELAY_MS = 2_000L
+
+        /** 行驶记录字段缺失诊断的上次记录时刻（限频用）。 */
+        @Volatile
+        var lastTripFieldDiagAtMs: Long = 0L
     }
 }
